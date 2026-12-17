@@ -2,6 +2,8 @@
 
 Many APC UPSs can only be monitored over USB. To see one in Home Assistant you normally need a Raspberry Pi or a PC next to it running NUT or apcupsd. This project replaces that computer with a small ESP32-S3 dev board. The board reads the UPS over USB and shows up in Home Assistant's **ESPHome** integration, with the battery level, runtime, on-battery status and more.
 
+On APC Smart-UPS models the board can also speak [Microlink](#microlink-load-watts-and-mains-readings), APC's own protocol, for the load, watts, mains voltage and temperature. Some of them, like the Smart-UPS C, don't send those over standard USB at all.
+
 APC's SmartConnect models are a common case. Their green SmartConnect Ethernet port only reports to APC's cloud service, not to anything on your local network.
 
 ![OpenSCAD render of the board in its 3D-printed case](case/renders/assembly.png)
@@ -10,7 +12,7 @@ APC's SmartConnect models are a common case. Their green SmartConnect Ethernet p
 
 | UPS | USB ID | UPS firmware | Result |
 |---|---|---|---|
-| APC Smart-UPS C 1500 with SmartConnect (SMC1500IC) | `051D:0003` | 02.0 (ID 1061) and 06.0 (ID 1028) | Every value listed below reads correctly |
+| APC Smart-UPS C 1500 with SmartConnect (SMC1500IC) | `051D:0003` | 02.0 (ID 1061) and 06.0 (ID 1028) | Every value listed below reads correctly. Microlink works on both firmware versions, and its readings match NUT's on 02.0. |
 
 Tested with ESPHome 2026.12.1. The config needs ESPHome 2026.11 or newer.
 
@@ -34,9 +36,49 @@ Other UPSs that use the standard USB HID Power Device protocol should work, beca
 
 **How often.** The SMC1500IC sends its status every 6 seconds, and the board passes each change on as soon as it arrives. Battery charge, runtime and the other values are read every 30 seconds.
 
-**Not available on the SMC1500IC:** load, watts, and input and output voltage. This model doesn't include them in its standard USB data. If your UPS does, add `input_voltage`, `output_voltage` and `load` (see [Settings](#settings)).
+**Load, watts and mains voltage** aren't in the SMC1500IC's standard USB data. Turn on [Microlink](#microlink-load-watts-and-mains-readings) to get them. A UPS that does send them over standard USB can use `input_voltage`, `input_frequency`, `output_voltage` and `load` without Microlink (see [Settings](#settings)).
 
 The board only reads from the UPS. It can't shut the UPS down, run a self-test or change its settings.
+
+### With Microlink on
+
+| Entity | Notes |
+|---|---|
+| **Load** | % of the UPS's rated power |
+| **Power**, **Apparent power** | W and VA drawn by everything plugged into the UPS. Worked out from the load and the UPS's rating, the same way NUT does. |
+| **Input voltage**, **Input frequency** | Mains coming in |
+| **Output voltage**, **Output frequency**, **Output current** | What the outlets get |
+| **Temperature** | Inside the UPS, in °C |
+| **Efficiency** | %. Empty when the load is too low for the UPS to measure it. |
+| **Last transfer reason** | Why the UPS last switched to or from battery, such as `Low input voltage` or `Acceptable input` |
+| **Times on battery** | The UPS's own count of switches to battery |
+| **Battery date (UPS)** | The battery date the UPS stores (NUT calls it `battery.date`) |
+| **Battery replacement due**, **Battery life** | The UPS's estimate of when the battery needs replacing, and its verdict on it: `OK`, `Near end` or `Exceeded` |
+| **Power rating**, **Apparent power rating**, **High transfer voltage**, **Low transfer voltage** | Fixed values from the UPS |
+| **Microlink** | `Live`, `Starting`, `Logging in`, `Waiting to retry`, `Stopped`, `Not supported` or `Disconnected` |
+
+**Energy.** To see kWh in Home Assistant's energy dashboard, add an *Integral* helper on *Power* (Settings → Devices & services → Helpers → Create helper → Integral sensor, with metric prefix k and time unit hours).
+
+## Microlink: load, watts and mains readings
+
+APC's newer Smart-UPS models also speak Microlink, APC's own protocol, inside the same USB connection. APC's PowerChute software uses it, and so does the new `apcmicrolink` driver in NUT. Some models, like the Smart-UPS C (SMC) range, give their load, watts and mains readings only that way. With Microlink on, the board reads it too.
+
+**Turning it on.** [`ups-example.yaml`](ups-example.yaml) already has it. In a device file of your own, add [`ups-microlink.yaml`](ups-microlink.yaml) to `packages`. It sets `microlink: true` and adds every sensor in the table above. For a UPS that isn't an APC Smart-UPS, leave it out.
+
+```yaml
+packages:
+  esp4ups: github://kiwizznz/esp4ups/ups-common.yaml@main
+  microlink: github://kiwizznz/esp4ups/ups-microlink.yaml@main   # or !include ups-microlink.yaml in a clone
+```
+
+**Read only.** The UPS serves no live readings until the board answers its login: a 4-byte answer worked out from values the UPS itself publishes, the same one PowerChute and NUT send. You don't set a password. That answer is the only thing the board ever writes. Apart from it, the board sends three one-byte messages: start, stop and "next page". There's no code that writes anything else, so the board can't switch outlets, start a test or change a setting, even by mistake.
+
+**What changes when it's on.**
+
+- While Microlink runs, the SMC1500IC stops sending its status every 6 seconds, so the board asks for it every 6 seconds instead. The board also watches Microlink's own status word, which it reads several times a second, and reads the full status as soon as that changes.
+- The board reads about 37 Microlink pages a second, as PowerChute does, so the readings it sends to Home Assistant every `update_interval` are never more than a second old.
+- If the UPS stops answering, the board starts a new session after 10 seconds. If the UPS doesn't answer at all, the board waits 30 seconds, then longer each time, up to 5 minutes. If the UPS turns down the login three times, or describes its data in a way the board doesn't know, the board stops trying until the UPS is reconnected or the board restarts, and *Microlink* shows `Stopped`. The standard readings carry on in every case.
+- A UPS without Microlink shows `Not supported` and works as before.
 
 ## Hardware, for each UPS
 
@@ -102,7 +144,8 @@ hid_ups:
 | `vid`, `pid` | `0x051D`, `0x0003` | USB vendor and product ID to look for. APC Back-UPS use `pid: 0x0002`. `pid: 0` accepts any product from that vendor. |
 | `update_interval` | `30s` | How often to read battery charge, runtime and the other values. Status changes go out when the UPS reports them, whatever this is set to. |
 | `charging_off_delay` | `20s` | See [Reliability](#reliability). `0s` shows every change. |
-| `input_voltage`, `input_frequency`, `output_voltage`, `load` | off | Extra sensors, for UPSs that report them. Give each a `name`. |
+| `input_voltage`, `input_frequency`, `output_voltage`, `load` | off | Extra sensors, for UPSs that report them, or with Microlink on. Give each a `name`. |
+| `microlink` | `false` | Also read APC Microlink (see [Microlink](#microlink-load-watts-and-mains-readings)). [`ups-microlink.yaml`](ups-microlink.yaml) sets it with all of Microlink's sensors, which need it: `real_power`, `apparent_power`, `output_current`, `output_frequency`, `temperature`, `efficiency`, `transfer_reason`, `battery_transfers`, `battery_date`, `battery_replace_date`, `battery_lifetime`, `real_power_nominal`, `apparent_power_nominal`, `input_transfer_high`, `input_transfer_low` and `microlink_status`. |
 
 For a board with different memory, override `esp32: flash_size:` (for example `8MB`) and `psram: mode:` (`quad` for boards with 2 MB of PSRAM). For a board with no PSRAM, add `psram: !remove`.
 
@@ -123,6 +166,7 @@ For a board with different memory, override `esp32: flash_size:` (for example `8
 1. When the UPS is plugged in, the board reads its HID report descriptor (the UPS's own description of the data it sends, and where) and parses it ([`hid_parser.cpp`](components/hid_ups/hid_parser.cpp)). Each value is then read from wherever this model puts it. That's why it works where the community `ups_hid` components, which assume Back-UPS report numbers, misread the SMC1500IC.
 2. [`ups_decoder.cpp`](components/hid_ups/ups_decoder.cpp) maps HID usage paths, such as `UPS.PowerSummary.RemainingCapacity`, to values. It uses the same mapping as the APC driver in NUT's `usbhid-ups`.
 3. Status flags arrive on the UPS's interrupt endpoint (every 6 seconds on the SMC1500IC) and changes are published straight away. Everything else is read with GET_REPORT every `update_interval`.
+4. With Microlink on, [`microlink.cpp`](components/hid_ups/microlink.cpp) runs a Microlink session through the UPS's two vendor HID reports for it, on the interrupt endpoints. It reads the page layout the UPS describes, answers the login, and decodes the values it needs. It's a port of NUT's `apcmicrolink` driver, cut down to reading.
 
 The board logs which reports the UPS sends by itself, how often, and when each status change arrived. That helps when trying a new model:
 
@@ -133,7 +177,7 @@ The board logs which reports the UPS sends by itself, how often, and when each s
 
 ## Tests
 
-The parser and decoder have desktop tests against the SMC1500IC's real report descriptor and reports captured from a live unit. They need a C++20 compiler:
+The parser and decoder have desktop tests against the SMC1500IC's real report descriptor and reports captured from a live unit. The Microlink client is tested against the SMC1500IC's real page layout (with its serial number and network details replaced), and against a simulated UPS that checks the client writes nothing but the login answer, recovers from noise, silence and refused logins, and backs off. The tests need a C++20 compiler:
 
 ```bash
 tests/run_tests.sh
@@ -149,13 +193,15 @@ tests/run_tests.sh
 | The board goes offline when the power fails | Its charger isn't on one of the UPS's battery-backed outlets. |
 | *Status* says `No data` | The UPS stopped answering. The board restarts itself after 10 minutes. If that doesn't fix it, unplug the UPS's USB cable for a few seconds. |
 | A value looks wrong on another UPS model | Open an issue with the board's log from when the UPS connects (`esphome logs`), and the *Model* it shows. |
+| *Microlink* shows `Stopped` or `Waiting to retry` | The log (`hid_ups.microlink`) says why. The standard readings still work. Open an issue with the log from when the UPS connects. |
 | Can't find the board after flashing | If it can't join Wi-Fi it starts a hotspot named `<device_name> Hotspot`, using `fallback_ap_password`. Join it to enter your Wi-Fi details. |
 
 ## Alternatives and credits
 
 - [NUT](https://networkupstools.org/) and [apcupsd](http://www.apcupsd.org/) are the usual way to monitor a USB UPS from a computer. The value mapping here follows NUT's APC HID driver.
+- The Microlink client is a port of NUT's experimental `apcmicrolink` driver, by Lukas Schmid and Nicolai Brogaard. They worked out the protocol, the page layout and the login.
 - [esp32-nut](https://github.com/maverick1982/esp32-nut) runs a full NUT server on an ESP32-S3. Use it if you want a NUT server instead of native ESPHome entities. Its issue reports documented the APC firmware quirk handled above.
 
 ## License
 
-[MIT](LICENSE)
+[GPL-3.0-or-later](LICENSE). The Microlink client is ported from NUT's `apcmicrolink` driver, which is GPL-2.0-or-later, so the project as a whole is GPL. Versions before Microlink support were MIT.

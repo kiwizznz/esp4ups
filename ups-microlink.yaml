@@ -1,0 +1,56 @@
+# Extra readings for APC Smart-UPS models that speak APC Microlink over USB, such as the
+# Smart-UPS C (SMC) range. Add it to a device file next to ups-common.yaml:
+#
+#   packages:
+#     common: !include ups-common.yaml
+#     microlink: !include ups-microlink.yaml
+#
+# The Smart-UPS C sends only battery and status readings over standard USB HID. Load, power,
+# mains voltage and frequency, temperature and more come only through Microlink, APC's own
+# protocol, which the board then reads as well. It is read only: the board sends the login
+# answer APC's PowerChute software also sends (the UPS serves no live readings without it)
+# and requests for pages, nothing that could change a setting or switch an outlet.
+
+hid_ups:
+  microlink: true
+  microlink_status:
+    name: "Microlink"
+  load:
+    name: "Load"
+    accuracy_decimals: 1
+  real_power:
+    name: "Power"
+  apparent_power:
+    name: "Apparent power"
+  input_voltage:
+    name: "Input voltage"
+  input_frequency:
+    name: "Input frequency"
+  output_voltage:
+    name: "Output voltage"
+  output_current:
+    name: "Output current"
+  output_frequency:
+    name: "Output frequency"
+  temperature:
+    name: "Temperature"
+  efficiency:
+    name: "Efficiency"
+  transfer_reason:
+    name: "Last transfer reason"
+  battery_transfers:
+    name: "Times on battery"
+  battery_date:
+    name: "Battery date (UPS)"
+  battery_replace_date:
+    name: "Battery replacement due"
+  battery_lifetime:
+    name: "Battery life"
+  real_power_nominal:
+    name: "Power rating"
+  apparent_power_nominal:
+    name: "Apparent power rating"
+  input_transfer_high:
+    name: "High transfer voltage"
+  input_transfer_low:
+    name: "Low transfer voltage"

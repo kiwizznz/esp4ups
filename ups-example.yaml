@@ -12,6 +12,9 @@ substitutions:
 
 packages:
   esp4ups: github://kiwizznz/esp4ups/ups-common.yaml@main
+  # APC Smart-UPS only: load, watts, mains voltage and temperature over APC's Microlink.
+  # Delete this line for any other UPS.
+  microlink: github://kiwizznz/esp4ups/ups-microlink.yaml@main
 
 external_components:
   - source: github://kiwizznz/esp4ups@main

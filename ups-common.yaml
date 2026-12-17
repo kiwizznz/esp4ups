@@ -100,13 +100,9 @@ hid_ups:
             b->make_call().set_date(x).perform();
   beeper:
     name: "Beeper"
-  # The SMC1500IC does not send these over HID; other models may.
-  # input_voltage:
-  #   name: "Input voltage"
-  # output_voltage:
-  #   name: "Output voltage"
-  # load:
-  #   name: "Load"
+  # APC Smart-UPS models don't send mains readings or load over standard HID: include
+  # ups-microlink.yaml for those. Other brands may send them, as input_voltage,
+  # input_frequency, output_voltage and load.
 
 # Today's date from Home Assistant, for the battery's age.
 time:

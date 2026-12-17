@@ -8,6 +8,7 @@
 #include "hid_parser.h"
 #include "ups_decoder.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string_view>
@@ -193,8 +194,22 @@ int main(int argc, char **argv) {
   tunnel[0] = 0x89;
   CHECK(dec.apply(tunnel.data(), tunnel.size(), ReportType::INPUT, t) == 0, "tunnel report decoded");
 
+  // While Microlink runs, the board reads the status flags on their own every few seconds.
+  // On the SMC1500IC they're all in report 0x07 (PresentStatus), a small part of the poll.
+  CHECK(!dec.status_report_ids().empty(), "no status reports");
+  for (uint8_t id : dec.status_report_ids())
+    CHECK(std::find(dec.poll_report_ids().begin(), dec.poll_report_ids().end(), id) != dec.poll_report_ids().end(),
+          "status report 0x%02X is not polled", id);
+  CHECK(std::find(dec.status_report_ids().begin(), dec.status_report_ids().end(), 0x07) !=
+            dec.status_report_ids().end(),
+        "PresentStatus report 0x07 missing from the status reports");
+  CHECK(dec.status_report_ids().size() < dec.poll_report_ids().size(), "status poll is not a subset");
+
   printf("poll ids:");
   for (uint8_t id : dec.poll_report_ids())
+    printf(" %02X", id);
+  printf(", status ids:");
+  for (uint8_t id : dec.status_report_ids())
     printf(" %02X", id);
   test_descriptor_limits();
   test_charging_hold();

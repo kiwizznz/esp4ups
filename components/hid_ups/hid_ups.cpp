@@ -4,8 +4,11 @@
 
 #include "esphome/core/application.h"
 #include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -13,6 +16,7 @@
 namespace esphome::hid_ups {
 
 static const char *const TAG = "hid_ups";
+static const char *const ML_TAG = "hid_ups.microlink";
 
 static constexpr uint8_t HID_GET_REPORT = 0x01;
 static constexpr uint8_t HID_REPORT_TYPE_FEATURE = 0x03;
@@ -27,6 +31,41 @@ static constexpr uint32_t STALE_MS = 120000;
 static constexpr uint32_t RECOVER_MS = 600000;
 // Gap between feature requests, so a slow UPS controller is not flooded.
 static constexpr uint32_t FEATURE_GAP_MS = 20;
+// The Microlink tunnel's vendor usages (page 0xFF86): 0xFC carries bytes to the UPS, 0xFD back.
+static constexpr Usage ML_TO_UPS{0xFF86, 0xFC};
+static constexpr Usage ML_FROM_UPS{0xFF86, 0xFD};
+// An OUT report the UPS hasn't taken in this long is cancelled.
+static constexpr uint32_t OUT_TIMEOUT_MS = 2000;
+// While the Microlink tunnel is busy, the SMC1500IC stops sending its status reports by
+// interrupt (every 6 s otherwise), so the board reads them itself at that rate.
+static constexpr uint32_t STATUS_POLL_MS = 6000;
+
+// Standard readings Microlink fills in when the UPS doesn't send them over HID.
+struct MetricFromMicrolink {
+  Metric metric;
+  MlValue value;
+};
+static constexpr MetricFromMicrolink ML_METRICS[] = {
+    {Metric::INPUT_VOLTAGE, MlValue::INPUT_VOLTAGE},
+    {Metric::INPUT_FREQUENCY, MlValue::INPUT_FREQUENCY},
+    {Metric::OUTPUT_VOLTAGE, MlValue::OUTPUT_VOLTAGE},
+    {Metric::LOAD, MlValue::LOAD},
+};
+
+// Where each Microlink-only sensor's value comes from. Power is worked out from the load.
+static constexpr MlValue ML_SENSOR_SOURCE[ML_SENSOR_COUNT] = {
+    /* REAL_POWER */ MlValue::COUNT,
+    /* APPARENT_POWER */ MlValue::COUNT,
+    /* OUTPUT_CURRENT */ MlValue::OUTPUT_CURRENT,
+    /* OUTPUT_FREQUENCY */ MlValue::OUTPUT_FREQUENCY,
+    /* TEMPERATURE */ MlValue::TEMPERATURE,
+    /* EFFICIENCY */ MlValue::EFFICIENCY,
+    /* BATTERY_TRANSFERS */ MlValue::BATTERY_TRANSFERS,
+    /* REAL_POWER_NOMINAL */ MlValue::REAL_POWER_NOMINAL,
+    /* APPARENT_POWER_NOMINAL */ MlValue::APPARENT_POWER_NOMINAL,
+    /* TRANSFER_HIGH */ MlValue::TRANSFER_HIGH,
+    /* TRANSFER_LOW */ MlValue::TRANSFER_LOW,
+};
 
 void HidUpsComponent::setup() {
   usb_host::USBClient::setup();
@@ -50,6 +89,9 @@ void HidUpsComponent::dump_config() {
     ESP_LOGCONFIG(TAG, "  Descriptor fields: %u, polled reports: %u", (unsigned) this->descriptor_.fields().size(),
                   (unsigned) this->decoder_.poll_report_ids().size());
   }
+  ESP_LOGCONFIG(TAG, "  Microlink: %s", !this->microlink_enabled_ ? "off"
+                                         : this->ml_ready_       ? "on"
+                                                                 : "on, but this UPS has no Microlink tunnel");
 }
 
 // ---- Device lifecycle (main loop) ----
@@ -63,15 +105,31 @@ bool HidUpsComponent::find_hid_interface_() {
     const usb_intf_desc_t *intf = usb_parse_interface_descriptor(config, n, 0, &offset);
     if (intf == nullptr || intf->bInterfaceClass != USB_CLASS_HID)
       continue;
+    uint8_t in_ep = 0, out_ep = 0;
+    uint16_t in_mps = 0, out_mps = 0;
     for (int e = 0; e < intf->bNumEndpoints; e++) {
       int ep_offset = offset;
       const usb_ep_desc_t *ep = usb_parse_endpoint_descriptor_by_index(intf, e, config->wTotalLength, &ep_offset);
-      if (ep != nullptr && (ep->bEndpointAddress & 0x80) && (ep->bmAttributes & 0x03) == USB_BM_ATTRIBUTES_XFER_INT) {
-        this->interface_ = intf->bInterfaceNumber;
-        this->in_ep_ = ep->bEndpointAddress;
-        this->in_mps_ = ep->wMaxPacketSize;
-        return true;
+      if (ep == nullptr || (ep->bmAttributes & 0x03) != USB_BM_ATTRIBUTES_XFER_INT)
+        continue;
+      if (ep->bEndpointAddress & 0x80) {
+        if (in_ep == 0) {
+          in_ep = ep->bEndpointAddress;
+          in_mps = ep->wMaxPacketSize;
+        }
+      } else if (out_ep == 0) {
+        // Only Microlink uses it.
+        out_ep = ep->bEndpointAddress;
+        out_mps = ep->wMaxPacketSize;
       }
+    }
+    if (in_ep != 0) {
+      this->interface_ = intf->bInterfaceNumber;
+      this->in_ep_ = in_ep;
+      this->in_mps_ = in_mps;
+      this->out_ep_ = out_ep;
+      this->out_mps_ = out_mps;
+      return true;
     }
   }
   return false;
@@ -90,8 +148,8 @@ void HidUpsComponent::on_connected() {
     return;
   }
   this->interface_claimed_ = true;
-  ESP_LOGI(TAG, "UPS attached: HID interface %u, interrupt endpoint 0x%02X (%u bytes)", this->interface_,
-           this->in_ep_, this->in_mps_);
+  ESP_LOGI(TAG, "UPS attached: HID interface %u, interrupt endpoints IN 0x%02X (%u bytes), OUT 0x%02X (%u bytes)",
+           this->interface_, this->in_ep_, this->in_mps_, this->out_ep_, this->out_mps_);
 
   this->start_descriptor_read_();
 }
@@ -165,9 +223,8 @@ void HidUpsComponent::on_descriptor_(const uint8_t *data, size_t len) {
   ESP_LOGI(TAG, "Polling feature reports:%s", ids);
   this->state_.reset();
   this->ready_ = true;
-  this->polling_ = true;  // read everything once straight away
-  this->poll_index_ = 0;
-  this->last_poll_ms_ = millis();
+  this->setup_microlink_();
+  this->start_poll_(false, millis());  // read everything once straight away
   this->last_data_ms_ = millis();
   this->stale_ = false;
   this->start_interrupt_in_();
@@ -180,10 +237,22 @@ void HidUpsComponent::on_disconnected() {
   ESP_LOGW(TAG, "UPS disconnected");
   this->ready_ = false;
   this->polling_ = false;
+  this->poll_status_only_ = false;
   if (this->in_ep_ != 0 && this->device_handle_ != nullptr) {
     usb_host_endpoint_halt(this->device_handle_, this->in_ep_);
     usb_host_endpoint_flush(this->device_handle_, this->in_ep_);
   }
+  if (this->out_ep_ != 0 && this->device_handle_ != nullptr) {
+    usb_host_endpoint_halt(this->device_handle_, this->out_ep_);
+    usb_host_endpoint_flush(this->device_handle_, this->out_ep_);
+  }
+  this->ml_.reset();
+  this->ml_ready_ = false;
+  this->ml_status_known_ = false;
+  this->ml_publish_due_ = false;
+  this->out_ep_ = 0;
+  this->out_in_flight_.store(false);
+  this->out_failed_.store(false);
   if (this->interface_claimed_) {
     usb_host_interface_release(this->handle_, this->device_handle_, this->interface_);
     this->interface_claimed_ = false;
@@ -203,6 +272,7 @@ void HidUpsComponent::on_disconnected() {
   }
   this->publish_connected_(false);
   this->publish_all_();
+  this->publish_microlink_status_();
   usb_host::USBClient::on_disconnected();
 }
 
@@ -249,11 +319,26 @@ void HidUpsComponent::start_interrupt_in_() {
   }
 }
 
+void HidUpsComponent::start_poll_(bool status_only, uint32_t now) {
+  this->polling_ = true;
+  this->poll_status_only_ = status_only;
+  this->poll_index_ = 0;
+  if (status_only) {
+    this->status_poll_ms_ = now;
+  } else {
+    this->last_poll_ms_ = now;
+    this->status_poll_ms_ = now;  // a full poll reads the status reports too
+  }
+}
+
 void HidUpsComponent::poll_next_feature_() {
-  const auto &ids = this->decoder_.poll_report_ids();
+  const auto &ids = this->poll_status_only_ ? this->decoder_.status_report_ids() : this->decoder_.poll_report_ids();
   if (this->poll_index_ >= ids.size()) {
     this->polling_ = false;
-    this->publish_all_();
+    // A status read publishes changes as they come in (see drain_reports_), like an
+    // interrupt report.
+    if (!this->poll_status_only_)
+      this->publish_all_();
     return;
   }
   uint8_t id = ids[this->poll_index_++];
@@ -303,6 +388,12 @@ void HidUpsComponent::drain_reports_() {
         since_last = this->interrupt_last_ms_[id] ? t - this->interrupt_last_ms_[id] : 0;
         this->interrupt_last_ms_[id] = t;
       }
+      // Microlink pages go to the Microlink client; the HID decoder has no use for them.
+      if (this->ml_ready_ && r.len > 1 && r.data[0] == this->ml_in_id_) {
+        this->ml_.feed(r.data + 1, r.len - 1, millis());
+        continue;
+      }
+      this->last_hid_input_ms_ = millis();
     }
     else
       this->feature_reports_++;
@@ -322,8 +413,8 @@ void HidUpsComponent::drain_reports_() {
         ESP_LOGI(TAG, "Status changed: feature report %02X", r.data[0]);
     }
   }
-  // Power events (mains lost, low battery) go out at once, not at the next poll.
-  if (flags_changed && this->ready_ && !this->polling_)
+  // Power events (mains lost, low battery) go out at once, not at the end of a full poll.
+  if (flags_changed && this->ready_ && (!this->polling_ || this->poll_status_only_))
     this->publish_flags_();
 }
 
@@ -358,9 +449,11 @@ void HidUpsComponent::loop() {
   }
 
   if (!this->polling_ && now - this->last_poll_ms_ >= this->update_interval_ms_) {
-    this->polling_ = true;
-    this->poll_index_ = 0;
-    this->last_poll_ms_ = now;
+    this->start_poll_(false, now);
+  } else if (!this->polling_ && this->ml_ready_ && this->ml_.state() == Microlink::State::RUNNING &&
+             now - this->last_hid_input_ms_ > STATUS_POLL_MS + 1000 && now - this->status_poll_ms_ >= STATUS_POLL_MS) {
+    // The UPS has stopped sending its status by interrupt while Microlink runs.
+    this->start_poll_(true, now);
   }
   if (this->polling_) {
     if (this->feature_in_flight_.load()) {
@@ -369,12 +462,254 @@ void HidUpsComponent::loop() {
         // completes it, so stop this round instead of piling more requests on top.
         ESP_LOGW(TAG, "Feature report request timed out; skipping the rest of this poll");
         this->polling_ = false;
-        this->publish_all_();
+        if (!this->poll_status_only_)
+          this->publish_all_();
       }
     } else if (now - this->feature_sent_ms_ >= FEATURE_GAP_MS) {
       this->poll_next_feature_();
     }
   }
+  this->run_microlink_(now);
+}
+
+// ---- Microlink ----
+
+void HidUpsComponent::setup_microlink_() {
+  this->ml_ready_ = false;
+  if (!this->microlink_enabled_)
+    return;
+  const HidField *in = this->descriptor_.find(ML_FROM_UPS, Usage{}, ReportType::INPUT);
+  const HidField *out = this->descriptor_.find(ML_TO_UPS, Usage{}, ReportType::OUTPUT);
+  if (in == nullptr || out == nullptr || this->out_ep_ == 0) {
+    ESP_LOGW(ML_TAG, "This UPS has no Microlink tunnel (%s); only the standard readings are available",
+             this->out_ep_ == 0 ? "no interrupt OUT endpoint" : "no vendor reports for it");
+    this->publish_microlink_status_();
+    return;
+  }
+  const size_t out_len = this->descriptor_.report_length(out->report_id, ReportType::OUTPUT);
+  const size_t max_len = std::min<size_t>(this->out_mps_ ? this->out_mps_ : 64, usb_host::USB_MAX_PACKET_SIZE);
+  if (out_len < 16 || out_len + 1 > max_len) {
+    ESP_LOGW(ML_TAG, "Unexpected tunnel report size (%u bytes); Microlink stays off", (unsigned) out_len);
+    this->publish_microlink_status_();
+    return;
+  }
+  this->ml_in_id_ = in->report_id;
+  this->ml_out_id_ = out->report_id;
+  this->ml_out_len_ = static_cast<uint8_t>(out_len);
+  this->ml_.reset();
+  this->ml_.set_seed(random_uint32());
+  this->ml_.set_log([](Microlink::Level level, const char *msg) {
+    switch (level) {
+      case Microlink::Level::ERROR:
+        ESP_LOGE(ML_TAG, "%s", msg);
+        break;
+      case Microlink::Level::WARN:
+        ESP_LOGW(ML_TAG, "%s", msg);
+        break;
+      case Microlink::Level::INFO:
+        ESP_LOGI(ML_TAG, "%s", msg);
+        break;
+      default:
+        ESP_LOGD(ML_TAG, "%s", msg);
+        break;
+    }
+  });
+  this->ml_status_known_ = false;
+  this->ml_summary_ms_ = millis();
+  this->ml_frames_at_summary_ = 0;
+  this->ml_ready_ = true;
+  ESP_LOGI(ML_TAG, "Tunnel: Input report %02X, Output report %02X (%u bytes) on endpoint 0x%02X", this->ml_in_id_,
+           this->ml_out_id_, this->ml_out_len_, this->out_ep_);
+}
+
+void HidUpsComponent::run_microlink_(uint32_t now) {
+  if (!this->ml_ready_)
+    return;
+  // Start after the first full read of the standard values. A no-op once running.
+  if (!this->polling_)
+    this->ml_.start(now);
+
+  if (this->out_failed_.exchange(false))
+    this->out_failures_++;
+  if (this->out_in_flight_.load()) {
+    if (now - this->out_sent_ms_ > OUT_TIMEOUT_MS) {
+      // The UPS isn't taking the report. Cancelling it fails the transfer, which frees it.
+      ESP_LOGW(ML_TAG, "The UPS did not take an OUT report in %u ms; cancelling it", (unsigned) OUT_TIMEOUT_MS);
+      usb_host_endpoint_halt(this->device_handle_, this->out_ep_);
+      usb_host_endpoint_flush(this->device_handle_, this->out_ep_);
+      usb_host_endpoint_clear(this->device_handle_, this->out_ep_);
+      this->out_sent_ms_ = now;
+    }
+  } else {
+    // Only the messages Microlink::poll() makes are ever sent: see microlink.h.
+    uint8_t msg[64];
+    const size_t n = this->ml_.poll(now, msg, this->ml_out_len_);
+    if (n > 0) {
+      uint8_t report[64] = {0};
+      report[0] = this->ml_out_id_;
+      memcpy(report + 1, msg, n);
+      // CALLBACK CONTEXT: USB task
+      auto callback = [this](const usb_host::TransferStatus &status) {
+        if (!status.success)
+          this->out_failed_.store(true);
+        this->out_in_flight_.store(false);
+        this->enable_loop_soon_any_context();
+        App.wake_loop_threadsafe();
+      };
+      this->out_in_flight_.store(true);
+      this->out_sent_ms_ = now;
+      if (!this->transfer_out(this->out_ep_, callback, report, this->ml_out_len_ + 1)) {
+        this->out_in_flight_.store(false);
+        this->out_failures_++;
+      }
+    }
+  }
+
+  // The standard readings may stop coming by interrupt while Microlink runs, so a change in
+  // Microlink's status word triggers a read of them straight away.
+  uint32_t status;
+  if (this->ml_.live() && this->ml_.get_raw(MlValue::STATUS, now, &status)) {
+    if (this->ml_status_known_ && status != this->ml_status_) {
+      ESP_LOGI(ML_TAG, "Status word changed: 0x%08" PRIX32 " -> 0x%08" PRIX32, this->ml_status_, status);
+      // A status read already under way becomes a full one; a full one carries on.
+      if (!this->polling_ || this->poll_status_only_)
+        this->start_poll_(false, now);
+    }
+    if (!this->ml_status_known_) {
+      // Just went live: publish once a full round of live pages has come, rather than wait
+      // for the next update.
+      this->ml_status_known_ = true;
+      this->ml_publish_due_ = true;
+      this->ml_publish_ms_ = now;
+    }
+    this->ml_status_ = status;
+  } else if (!this->ml_.live()) {
+    this->ml_status_known_ = false;
+  }
+  if (this->ml_publish_due_ && now - this->ml_publish_ms_ >= 1500) {
+    this->ml_publish_due_ = false;
+    this->publish_all_();
+  }
+  this->publish_microlink_status_();
+}
+
+void HidUpsComponent::publish_microlink_status_() {
+#ifdef USE_TEXT_SENSOR
+  if (this->microlink_status_sensor_ == nullptr)
+    return;
+  uint8_t code;
+  const char *text;
+  if (!this->ready_) {
+    code = 6;
+    text = "Disconnected";
+  } else if (!this->ml_ready_) {
+    code = 0;
+    text = "Not supported";
+  } else if (this->ml_.gave_up()) {
+    code = 1;
+    text = "Stopped";
+  } else if (this->ml_.live()) {
+    code = 2;
+    text = "Live";
+  } else {
+    switch (this->ml_.state()) {
+      case Microlink::State::RUNNING:
+        code = 3;
+        text = "Logging in";
+        break;
+      case Microlink::State::BACKOFF:
+        code = 4;
+        text = "Waiting to retry";
+        break;
+      default:
+        code = 5;
+        text = "Starting";
+        break;
+    }
+  }
+  if (code == this->ml_shown_state_)
+    return;
+  this->ml_shown_state_ = code;
+  this->microlink_status_sensor_->publish_state(text);
+#endif
+}
+
+void HidUpsComponent::publish_microlink_(uint32_t now) {
+  if (!this->microlink_enabled_)
+    return;
+#ifdef USE_SENSOR
+  for (size_t i = 0; i < ML_SENSOR_COUNT; i++) {
+    auto *sens = this->ml_sensors_[i];
+    if (sens == nullptr)
+      continue;
+    float v = NAN;
+    bool ok;
+    switch (static_cast<MlSensor>(i)) {
+      case MlSensor::REAL_POWER:
+        ok = this->ml_.real_power(now, &v);
+        break;
+      case MlSensor::APPARENT_POWER:
+        ok = this->ml_.apparent_power(now, &v);
+        break;
+      default:
+        ok = this->ml_.get(ML_SENSOR_SOURCE[i], now, &v);
+        break;
+    }
+    // Negative efficiencies are codes, such as -2 for "load too low to measure".
+    if (!ok || (static_cast<MlSensor>(i) == MlSensor::EFFICIENCY && v < 0))
+      v = NAN;
+    if (std::isnan(v) && !sens->has_state())
+      continue;
+    sens->publish_state(v);
+  }
+#endif
+#ifdef USE_TEXT_SENSOR
+  uint32_t raw;
+  char text[16];
+  auto publish = [](text_sensor::TextSensor *ts, const char *value) {
+    if (ts != nullptr && value != nullptr && (!ts->has_state() || ts->get_state() != value))
+      ts->publish_state(value);
+  };
+  if (this->transfer_reason_sensor_ != nullptr && this->ml_.get_raw(MlValue::TRANSFER_REASON, now, &raw)) {
+    const char *reason = microlink::transfer_reason_text(raw);
+    if (reason == nullptr) {
+      snprintf(text, sizeof text, "Code %" PRIu32, raw);
+      reason = text;
+    }
+    publish(this->transfer_reason_sensor_, reason);
+  }
+  if (this->battery_lifetime_sensor_ != nullptr && this->ml_.get_raw(MlValue::BATTERY_LIFETIME, now, &raw))
+    publish(this->battery_lifetime_sensor_, microlink::battery_lifetime_text(raw));
+  if (this->battery_date_sensor_ != nullptr && this->ml_.get_raw(MlValue::BATTERY_DATE, now, &raw) &&
+      microlink::date_to_string(raw, text, sizeof text))
+    publish(this->battery_date_sensor_, text);
+  if (this->battery_replace_date_sensor_ != nullptr && this->ml_.get_raw(MlValue::BATTERY_REPLACE_DATE, now, &raw) &&
+      microlink::date_to_string(raw, text, sizeof text))
+    publish(this->battery_replace_date_sensor_, text);
+#endif
+}
+
+void HidUpsComponent::log_microlink_summary_(uint32_t now) {
+  if (!this->ml_ready_)
+    return;
+  const uint32_t frames = this->ml_.frames();
+  const uint32_t secs = (now - this->ml_summary_ms_) / 1000;
+  const uint32_t pages = frames - this->ml_frames_at_summary_;
+  this->ml_frames_at_summary_ = frames;
+  this->ml_summary_ms_ = now;
+  float load = NAN, watts = NAN, vin = NAN, temp = NAN;
+  uint32_t energy = 0;
+  this->ml_.get(MlValue::LOAD, now, &load);
+  this->ml_.real_power(now, &watts);
+  this->ml_.get(MlValue::INPUT_VOLTAGE, now, &vin);
+  this->ml_.get(MlValue::TEMPERATURE, now, &temp);
+  this->ml_.get_raw(MlValue::OUTPUT_ENERGY, now, &energy);
+  ESP_LOGD(ML_TAG,
+           "%s, session %u: %u pages in %u s, %u timeouts, %u failed sends; load %.1f%% (%.0f W), input %.1f V, "
+           "%.1f C, energy counter %" PRIu32,
+           this->ml_.gave_up() ? "stopped" : this->ml_.live() ? "live" : "not live", (unsigned) this->ml_.sessions(),
+           (unsigned) pages, (unsigned) secs, (unsigned) this->ml_.timeouts(), (unsigned) this->out_failures_, load,
+           watts, vin, temp, energy);
 }
 
 void HidUpsComponent::check_health_(uint32_t now) {
@@ -467,17 +802,25 @@ void HidUpsComponent::publish_flags_() {
 
 void HidUpsComponent::publish_all_() {
   const UpsState &s = this->state_;
+  const uint32_t now = millis();
 #ifdef USE_SENSOR
   for (size_t i = 0; i < METRIC_COUNT; i++) {
     auto *sens = this->metric_sensors_[i];
     if (sens == nullptr)
       continue;
     float v = s.metrics[i];
+    if (std::isnan(v) && this->ml_ready_) {
+      for (const auto &m : ML_METRICS) {
+        if (static_cast<size_t>(m.metric) == i && !this->ml_.get(m.value, now, &v))
+          v = NAN;
+      }
+    }
     if (std::isnan(v) && !sens->has_state())
       continue;
     sens->publish_state(v);
   }
 #endif
+  this->publish_microlink_(now);
 #ifdef USE_TEXT_SENSOR
   if (this->manufacture_date_sensor_ != nullptr) {
     float raw = s.get(Metric::UPS_MFR_DATE);
@@ -514,6 +857,7 @@ void HidUpsComponent::publish_all_() {
       this->interrupt_ids_[id] = 0;
     }
     ESP_LOGD(TAG, "Interrupt reports since last summary:%s", pos ? ids : " none");
+    this->log_microlink_summary_(now);
   }
 }
 

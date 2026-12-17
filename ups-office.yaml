@@ -13,6 +13,7 @@ substitutions:
 
 packages:
   common: !include ups-common.yaml
+  microlink: !include ups-microlink.yaml
 
 external_components:
   - source:

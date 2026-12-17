@@ -94,6 +94,7 @@ void UpsDecoder::clear() {
   for (auto &b : this->flag_)
     b = Binding{};
   this->poll_ids_.clear();
+  this->status_ids_.clear();
   this->desc_ = nullptr;
   this->str_model_report_ = 0;
   this->bound_ = false;
@@ -112,15 +113,18 @@ bool UpsDecoder::bind(const HidDescriptor &desc) {
       this->flag_[fl].field[t] = find_flag(desc, FLAG_LEAVES[fl], types[t]);
   }
 
-  auto add_poll = [this](const HidField *f) {
-    if (f != nullptr && std::find(this->poll_ids_.begin(), this->poll_ids_.end(), f->report_id) == this->poll_ids_.end())
-      this->poll_ids_.push_back(f->report_id);
+  auto add_id = [](std::vector<uint8_t> &ids, const HidField *f) {
+    if (f != nullptr && std::find(ids.begin(), ids.end(), f->report_id) == ids.end())
+      ids.push_back(f->report_id);
   };
   for (auto &b : this->metric_)
-    add_poll(b.field[1]);
-  for (auto &b : this->flag_)
-    add_poll(b.field[1]);
+    add_id(this->poll_ids_, b.field[1]);
+  for (auto &b : this->flag_) {
+    add_id(this->poll_ids_, b.field[1]);
+    add_id(this->status_ids_, b.field[1]);
+  }
   std::sort(this->poll_ids_.begin(), this->poll_ids_.end());
+  std::sort(this->status_ids_.begin(), this->status_ids_.end());
 
   const HidField *model = desc.find(P(0xFE), POWER_SUMMARY, ReportType::FEATURE);
   if (model != nullptr)

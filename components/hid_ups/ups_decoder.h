@@ -79,6 +79,8 @@ class UpsDecoder {
 
   // Distinct Feature report IDs that carry a value we use, to poll with GET_REPORT.
   const std::vector<uint8_t> &poll_report_ids() const { return this->poll_ids_; }
+  // The subset of those that carry a status flag (on mains, charging, low battery...).
+  const std::vector<uint8_t> &status_report_ids() const { return this->status_ids_; }
   // Payload length (without the ID byte) of a Feature report.
   size_t feature_length(uint8_t report_id) const;
 
@@ -94,6 +96,7 @@ class UpsDecoder {
   Binding metric_[METRIC_COUNT];
   Binding flag_[FLAG_COUNT];
   std::vector<uint8_t> poll_ids_;
+  std::vector<uint8_t> status_ids_;
   const HidDescriptor *desc_{nullptr};
   uint8_t str_model_report_{0};
   bool bound_{false};
