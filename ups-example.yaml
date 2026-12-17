@@ -1,0 +1,18 @@
+# One UPS bridge, built straight from GitHub: no need to clone this repo.
+# Works in ESPHome Builder (the Home Assistant add-on) or with the esphome command.
+#
+# 1. Copy this file (one per UPS) and change the three substitutions.
+# 2. Add the secrets it uses to your secrets.yaml (see secrets.yaml.example):
+#    wifi_ssid, wifi_password, fallback_ap_password and this UPS's API key.
+
+substitutions:
+  device_name: ups-office            # hostname: lowercase letters, digits and dashes
+  friendly_name: UPS Office          # the device's name in Home Assistant
+  api_key: !secret ups_office_api_key
+
+packages:
+  esp4ups: github://kiwizznz/esp4ups/ups-common.yaml@main
+
+external_components:
+  - source: github://kiwizznz/esp4ups@main
+    components: [hid_ups]

@@ -1,0 +1,171 @@
+# Shared config for one ESP32-S3 dev board reading a UPS over USB (HID Power Device).
+# Each UPS gets a small device file that sets its name and API key and includes this
+# one: ups-example.yaml (builds straight from GitHub), or ups-office.yaml and
+# ups-garage.yaml (build from a local clone).
+#
+# Board ports (labels vary: USB_UART / USB_OTG, COM / USB, UART / USB):
+#   UART port: power from a 5 V charger on a UPS outlet, first flash, serial logs.
+#   OTG port:  to the UPS's USB port. It must send 5 V to the UPS, so the USB-OTG
+#              (or IN-OUT) solder pads on the underside must be bridged. Some boards,
+#              like the YN038-V1.1, ship with them already bridged.
+#
+# The hid_ups component isn't included here: each device file says where it comes from.
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.11.0
+  platformio_options:
+    board_build.flash_mode: dio
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+# The native USB port belongs to the UPS, so logs go to UART0 (the COM port).
+logger:
+  hardware_uart: UART0
+
+api:
+  encryption:
+    key: ${api_key}
+
+ota:
+  - platform: esphome
+    encryption: {}   # reuses the api encryption key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${device_name} Hotspot"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+usb_host:
+
+hid_ups:
+  update_interval: 30s
+  status:
+    name: "Status"
+  online:
+    name: "On mains power"
+  connected:
+    name: "UPS connected"
+  battery_charge:
+    name: "Battery charge"
+  battery_runtime:
+    name: "Battery runtime"
+  battery_voltage:
+    name: "Battery voltage"
+  battery_voltage_nominal:
+    name: "Battery nominal voltage"
+  battery_charge_low:
+    name: "Low battery charge level"
+  battery_runtime_low:
+    name: "Low battery runtime level"
+  charging:
+    name: "Charging"
+  discharging:
+    name: "Discharging"
+  low_battery:
+    name: "Low battery"
+  replace_battery:
+    name: "Replace battery"
+  overload:
+    name: "Overload"
+  shutdown_imminent:
+    name: "Shutdown imminent"
+  model:
+    name: "Model"
+  serial_number:
+    name: "Serial number"
+  manufacture_date:
+    id: ups_mfr_date
+    name: "Manufacture date"
+    on_value:
+      # Until someone sets "Battery installed", assume the battery is the one fitted
+      # at the factory. 2000-01-01 is the placeholder meaning "not set yet".
+      - lambda: |-
+          auto *b = id(battery_installed);
+          if (b->year == 2000 && b->month == 1 && b->day == 1 && x.size() == 10)
+            b->make_call().set_date(x).perform();
+  beeper:
+    name: "Beeper"
+  # The SMC1500IC does not send these over HID; other models may.
+  # input_voltage:
+  #   name: "Input voltage"
+  # output_voltage:
+  #   name: "Output voltage"
+  # load:
+  #   name: "Load"
+
+# Today's date from Home Assistant, for the battery's age.
+time:
+  - platform: homeassistant
+    id: ha_time
+    on_time_sync:
+      - component.update: battery_age
+
+# The UPS doesn't report when its battery was replaced, so this is set by hand in
+# Home Assistant after a battery swap. The board keeps it in flash.
+datetime:
+  - platform: template
+    id: battery_installed
+    name: "Battery installed"
+    type: date
+    optimistic: true
+    restore_value: true
+    initial_value: "2000-01-01"
+    entity_category: config
+    icon: mdi:battery-clock
+    on_value:
+      - component.update: battery_age
+
+sensor:
+  - platform: template
+    id: battery_age
+    name: "Battery age"
+    unit_of_measurement: "years"
+    accuracy_decimals: 1
+    state_class: measurement
+    entity_category: diagnostic
+    icon: mdi:battery-clock-outline
+    update_interval: 1h
+    lambda: |-
+      auto now = id(ha_time).now();
+      auto *b = id(battery_installed);
+      if (!now.is_valid() || b->year <= 2000)
+        return NAN;
+      // Days since 1970-01-01 for a calendar date (Howard Hinnant's days_from_civil).
+      auto days = [](int y, int m, int d) -> int {
+        y -= m <= 2;
+        int era = (y >= 0 ? y : y - 399) / 400;
+        int yoe = y - era * 400;
+        int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+        int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+      };
+      return (days(now.year, now.month, now.day_of_month) - days(b->year, b->month, b->day)) / 365.25f;
+  - platform: wifi_signal
+    name: "Wi-Fi signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+
+button:
+  - platform: restart
+    name: "Restart"
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"

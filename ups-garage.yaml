@@ -1,0 +1,21 @@
+# One UPS bridge (garage), built from this local clone. Shared settings are in
+# ups-common.yaml. To build from GitHub without cloning, use ups-example.yaml.
+#
+# First flash, with the board's UART port plugged into this computer:
+#   esphome run ups-garage.yaml
+# Later updates over Wi-Fi:
+#   esphome run ups-garage.yaml --device ups-garage.local
+
+substitutions:
+  device_name: ups-garage
+  friendly_name: UPS Garage
+  api_key: !secret ups_garage_api_key
+
+packages:
+  common: !include ups-common.yaml
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [hid_ups]
