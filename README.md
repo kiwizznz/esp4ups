@@ -102,7 +102,7 @@ The board's RGB LED shows how things are, so you can tell at a glance behind the
 | Red, flashing every second | The UPS has stopped sending data, or isn't connected. |
 | Blue blink every 2 s | No Wi-Fi, or Home Assistant isn't connected. |
 
-The *Status light* switch in Home Assistant turns it off. The LED is on GPIO48, as on the YN038-V1.1. Some boards use GPIO38 instead: set `status_led_pin` under `substitutions:` in the device file. A few boards leave the LED unconnected until two pads marked `RGB` next to it are bridged with solder.
+The *Status light* switch in Home Assistant turns it off, and the *Status light test* button shows each colour for 10 seconds. The LED is on GPIO48, as on the YN038-V1.1. Some boards use GPIO38 instead: set `status_led_pin` under `substitutions:` in the device file. A few boards leave the LED unconnected until two pads marked `RGB` next to it are bridged with solder.
 
 ## Hardware, for each UPS
 

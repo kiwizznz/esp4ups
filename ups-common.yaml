@@ -170,6 +170,13 @@ sensor:
 button:
   - platform: restart
     name: "Restart"
+  # Shows each colour for 10 s: green, amber, red, blue.
+  - platform: template
+    name: "Status light test"
+    icon: mdi:led-on
+    entity_category: config
+    on_press:
+      - lambda: id(status_light_test_ms) = millis() | 1;
 
 text_sensor:
   - platform: wifi_info
@@ -181,7 +188,8 @@ text_sensor:
 #   amber blink every 2 s    standard readings fine, but Microlink isn't answering
 #   red blink every second   the UPS stopped sending data, or isn't connected
 #   blue blink every 2 s     no Wi-Fi, or Home Assistant isn't connected
-# The "Status light" switch in Home Assistant turns it off.
+# The "Status light" switch in Home Assistant turns it off; "Status light test" shows
+# each colour for 10 s.
 light:
   - platform: esp32_rmt_led_strip
     id: status_rgb
@@ -192,6 +200,11 @@ light:
     rgb_order: GRB
     default_transition_length: 0s
     restore_mode: ALWAYS_OFF
+
+globals:
+  - id: status_light_test_ms
+    type: uint32_t
+    initial_value: "0"
 
 switch:
   - platform: template
@@ -216,6 +229,18 @@ interval:
           H h = id(ups).health();
           bool net = wifi::global_wifi_component->is_connected() &&
                      api::global_api_server->is_connected();
+          uint32_t test = id(status_light_test_ms);
+          bool testing = test != 0 && millis() - test < 40000;
+          if (test != 0 && !testing)
+            id(status_light_test_ms) = 0;
+          if (testing) {
+            net = true;
+            const H order[] = {H::OK, H::MICROLINK, H::DISCONNECTED, H::OK};
+            uint32_t step = (millis() - test) / 10000;
+            h = order[step];
+            if (step == 3)
+              net = false;
+          }
           if (h == H::DISCONNECTED || h == H::NO_DATA) {
             r = 255; period = 10; lit = 5;
           } else if (!net) {
@@ -225,7 +250,7 @@ interval:
           } else {
             g = 255; period = 50; lit = 2;
           }
-          bool on = id(status_light_on).state && (tick % period) < lit;
+          bool on = (testing || id(status_light_on).state) && (tick % period) < lit;
           int key = on ? (r << 16 | g << 8 | b) : 0;
           if (key == last)
             return;
