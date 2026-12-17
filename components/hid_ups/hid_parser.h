@@ -32,6 +32,10 @@ struct Usage {
 };
 
 static constexpr size_t MAX_PATH = 6;
+// Limits on what a descriptor may describe, so a broken or hostile USB device can't make
+// the parser allocate without bound. The SMC1500IC has 253 fields and reports under 64 bytes.
+static constexpr size_t MAX_FIELDS = 1024;
+static constexpr uint32_t MAX_REPORT_BITS = 8 * 1024;
 
 struct HidField {
   uint8_t report_id{0};

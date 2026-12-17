@@ -57,6 +57,30 @@ static const std::vector<std::vector<uint8_t>> SMC_FEATURE_REPORTS = {
     {0x14, 0x01},              // AudibleAlarmControl: disabled
 };
 
+// A broken or hostile descriptor must not make the parser allocate without bound.
+static void test_descriptor_limits() {
+  // Usage Page (Power Device), Usage (UPS), Collection (Application), Report ID 1.
+  const std::vector<uint8_t> head = {0x05, 0x84, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x01};
+  // Report Size 8, then 50 x [Report Count 65535, Usage (Voltage), Feature (Data, Var)].
+  std::vector<uint8_t> huge = head;
+  huge.insert(huge.end(), {0x75, 0x08});
+  for (int i = 0; i < 50; i++)
+    huge.insert(huge.end(), {0x96, 0xFF, 0xFF, 0x09, 0x30, 0xB1, 0x02});
+  huge.push_back(0xC0);
+  HidDescriptor a;
+  CHECK(!a.parse(huge.data(), huge.size()), "65535-count report accepted");
+  CHECK(a.fields().empty(), "huge report kept %zu fields", a.fields().size());
+  // Report Size 1, Report Count 255, then 10 x [Usage, Feature]: 2550 one-bit fields.
+  std::vector<uint8_t> many = head;
+  many.insert(many.end(), {0x75, 0x01, 0x95, 0xFF});
+  for (int i = 0; i < 10; i++)
+    many.insert(many.end(), {0x09, 0x30, 0xB1, 0x02});
+  many.push_back(0xC0);
+  HidDescriptor b;
+  CHECK(!b.parse(many.data(), many.size()), "too many fields accepted");
+  CHECK(b.fields().size() == MAX_FIELDS, "kept %zu fields", b.fields().size());
+}
+
 static void test_charging_hold() {
   // Blip: on, off for one 6 s report, on again -> never shown as off.
   ChargingHold h;
@@ -172,6 +196,7 @@ int main(int argc, char **argv) {
   printf("poll ids:");
   for (uint8_t id : dec.poll_report_ids())
     printf(" %02X", id);
+  test_descriptor_limits();
   test_charging_hold();
 
   printf("\n%s (%d failures)\n", failures ? "FAILED" : "OK", failures);

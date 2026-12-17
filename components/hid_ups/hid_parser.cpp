@@ -122,6 +122,8 @@ bool HidDescriptor::parse(const uint8_t *data, size_t len) {
         case 0xB: {  // Feature
           ReportType rt = tag == 0x8 ? ReportType::INPUT : (tag == 0x9 ? ReportType::OUTPUT : ReportType::FEATURE);
           uint16_t &bits = cursor_for(g.report_id, rt);
+          if (bits + static_cast<uint32_t>(g.report_count) * g.report_size > MAX_REPORT_BITS)
+            return false;  // no UPS report is this long
           // Constant items are padding only when they have no usage. UPSs (APC included)
           // mark many read-only values as Constant, so those still carry data.
           bool variable = uval & 0x02;
@@ -132,6 +134,8 @@ bool HidDescriptor::parse(const uint8_t *data, size_t len) {
           }
           for (uint16_t k = 0; k < g.report_count; k++) {
             if (n_usages > 0) {
+              if (this->fields_.size() >= MAX_FIELDS)
+                return false;
               HidField f;
               f.report_id = g.report_id;
               f.type = rt;
