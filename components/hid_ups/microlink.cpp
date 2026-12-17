@@ -285,33 +285,36 @@ struct ValueSpec {
   const char *path;
   bool is_signed;
   uint8_t bin_point;  // fixed point: the raw value divided by 2^bin_point
+  // A rating or setting. The UPS sends its page far less often than the measurements': about
+  // every 45 s when asked for 8 pages a second, so it is kept for SLOW_FRESH_MS.
+  bool slow;
 };
 
 // Indexed by MlValue.
 constexpr ValueSpec VALUES[ML_VALUE_COUNT] = {
-    /* LOAD */ {"2:4.7.28", false, 8},
-    /* LOAD_APPARENT */ {"2:4.7.49", false, 8},
-    /* REAL_POWER_NOMINAL */ {"2:4.7.2A", false, 0},
-    /* APPARENT_POWER_NOMINAL */ {"2:4.7.2B", false, 0},
-    /* INPUT_VOLTAGE */ {"2:4.6.25", false, 6},
-    /* INPUT_FREQUENCY */ {"2:4.6.27", false, 7},
-    /* OUTPUT_VOLTAGE */ {"2:4.7.25", false, 6},
-    /* OUTPUT_CURRENT */ {"2:4.7.26", false, 5},
-    /* OUTPUT_FREQUENCY */ {"2:4.7.27", false, 7},
-    /* TEMPERATURE */ {"2:4.5.22", true, 7},
-    /* EFFICIENCY */ {"3:17", true, 7},
-    /* OUTPUT_ENERGY */ {"3:26", false, 0},
-    /* BATTERY_VOLTAGE */ {"2:4.5.21", true, 5},
-    /* BATTERY_CHARGE */ {"2:4.5.20", false, 9},
-    /* BATTERY_RUNTIME */ {"2:4.5.9F", false, 0},
-    /* TRANSFER_HIGH */ {"2:4.7.D", false, 0},
-    /* TRANSFER_LOW */ {"2:4.7.E", false, 0},
-    /* BATTERY_TRANSFERS */ {"2:4.5.F.59", false, 0},
-    /* STATUS */ {"2:4.A", false, 0},
-    /* TRANSFER_REASON */ {"2:B", false, 0},
-    /* BATTERY_DATE */ {"2:4.5.48", false, 0},
-    /* BATTERY_REPLACE_DATE */ {"2:4.5.19", false, 0},
-    /* BATTERY_LIFETIME */ {"2:4.5.74", false, 0},
+    /* LOAD */ {"2:4.7.28", false, 8, false},
+    /* LOAD_APPARENT */ {"2:4.7.49", false, 8, false},
+    /* REAL_POWER_NOMINAL */ {"2:4.7.2A", false, 0, true},
+    /* APPARENT_POWER_NOMINAL */ {"2:4.7.2B", false, 0, true},
+    /* INPUT_VOLTAGE */ {"2:4.6.25", false, 6, false},
+    /* INPUT_FREQUENCY */ {"2:4.6.27", false, 7, false},
+    /* OUTPUT_VOLTAGE */ {"2:4.7.25", false, 6, false},
+    /* OUTPUT_CURRENT */ {"2:4.7.26", false, 5, false},
+    /* OUTPUT_FREQUENCY */ {"2:4.7.27", false, 7, false},
+    /* TEMPERATURE */ {"2:4.5.22", true, 7, false},
+    /* EFFICIENCY */ {"3:17", true, 7, false},
+    /* OUTPUT_ENERGY */ {"3:26", false, 0, false},
+    /* BATTERY_VOLTAGE */ {"2:4.5.21", true, 5, false},
+    /* BATTERY_CHARGE */ {"2:4.5.20", false, 9, false},
+    /* BATTERY_RUNTIME */ {"2:4.5.9F", false, 0, false},
+    /* TRANSFER_HIGH */ {"2:4.7.D", false, 0, true},
+    /* TRANSFER_LOW */ {"2:4.7.E", false, 0, true},
+    /* BATTERY_TRANSFERS */ {"2:4.5.F.59", false, 0, false},
+    /* STATUS */ {"2:4.A", false, 0, false},
+    /* TRANSFER_REASON */ {"2:B", false, 0, false},
+    /* BATTERY_DATE */ {"2:4.5.48", false, 0, true},
+    /* BATTERY_REPLACE_DATE */ {"2:4.5.19", false, 0, true},
+    /* BATTERY_LIFETIME */ {"2:4.5.74", false, 0, true},
 };
 
 // For the login. Indexed by Microlink::Login.
@@ -357,6 +360,26 @@ uint8_t Microlink::random_byte_() {
 void Microlink::start(uint32_t now) {
   if (this->state_ == State::IDLE && !this->gave_up_)
     this->begin_session_(now);
+}
+
+bool Microlink::awaiting_reply(uint32_t now) const {
+  switch (this->state_) {
+    case State::STARTING:
+      // After the INIT that follows each STOP; the STOP itself has no answer.
+      return this->attempts_ > 0 && !this->send_init_ && now - this->last_request_ms_ < INIT_RETRY_MS;
+    case State::RUNNING:
+      return !this->want_next_ && now - this->last_request_ms_ < REPLY_TIMEOUT_MS;
+    default:
+      return false;
+  }
+}
+
+void Microlink::retry_now(uint32_t now) {
+  // Not after a refused login: that wait is the UPS's to set, not ours.
+  if (this->state_ != State::BACKOFF || this->gave_up_ || this->backoff_ms_ == REFUSED_BACKOFF_MS)
+    return;
+  this->next_backoff_ms_ = BACKOFF_MIN_MS;
+  this->begin_session_(now);
 }
 
 void Microlink::stop() {
@@ -442,7 +465,7 @@ size_t Microlink::poll(uint32_t now, uint8_t *out, size_t out_size) {
   if (now - this->last_sweep_ms_ >= 1000) {
     this->last_sweep_ms_ = now;
     for (size_t i = 0; i < this->page_session_.size(); i++) {
-      if (this->page_session_[i] != 0 && now - this->page_ms_[i] > FRESH_MS)
+      if (this->page_session_[i] != 0 && now - this->page_ms_[i] > SLOW_FRESH_MS)
         this->page_session_[i] = 0;
     }
   }
@@ -824,18 +847,18 @@ bool Microlink::seen_in_session_(const Pos &p, uint32_t session) const {
   return true;
 }
 
-bool Microlink::fresh_(const Pos &p, uint32_t now) const {
+bool Microlink::fresh_(const Pos &p, uint32_t now, uint32_t max_age) const {
   if (p.size == 0 || this->width_ == 0 || p.offset + p.size > this->pages_.size())
     return false;
   for (uint32_t i = p.offset / this->width_; i <= (p.offset + p.size - 1) / this->width_; i++) {
-    if (this->page_session_[i] == 0 || now - this->page_ms_[i] > FRESH_MS)
+    if (this->page_session_[i] == 0 || now - this->page_ms_[i] > max_age)
       return false;
   }
   return true;
 }
 
-bool Microlink::read_(const Pos &p, uint32_t now, uint32_t *out) const {
-  if (p.size > 4 || !this->fresh_(p, now))
+bool Microlink::read_(const Pos &p, uint32_t now, uint32_t max_age, uint32_t *out) const {
+  if (p.size > 4 || !this->fresh_(p, now, max_age))
     return false;
   uint32_t raw = 0;
   for (unsigned i = 0; i < p.size; i++)
@@ -844,15 +867,17 @@ bool Microlink::read_(const Pos &p, uint32_t now, uint32_t *out) const {
   return true;
 }
 
+static uint32_t max_age_(size_t value) { return VALUES[value].slow ? Microlink::SLOW_FRESH_MS : Microlink::FRESH_MS; }
+
 bool Microlink::get_raw(MlValue v, uint32_t now, uint32_t *out) const {
   const size_t i = static_cast<size_t>(v);
-  return i < ML_VALUE_COUNT && this->read_(this->values_[i], now, out);
+  return i < ML_VALUE_COUNT && this->read_(this->values_[i], now, max_age_(i), out);
 }
 
 bool Microlink::get(MlValue v, uint32_t now, float *out) const {
   const size_t i = static_cast<size_t>(v);
   uint32_t raw;
-  if (i >= ML_VALUE_COUNT || !this->read_(this->values_[i], now, &raw))
+  if (i >= ML_VALUE_COUNT || !this->read_(this->values_[i], now, max_age_(i), &raw))
     return false;
   const ValueSpec &spec = VALUES[i];
   const unsigned bits = this->values_[i].size * 8u;

@@ -653,6 +653,72 @@ static void test_layout_change(const std::vector<uint8_t> &pages) {
   b.check_read_only("layout change");
 }
 
+static void test_retry_now(const std::vector<uint8_t> &pages) {
+  // Waiting to retry, it starts at once when asked (the board asks when a stuck message finally
+  // goes through), but not while sitting out a refused login.
+  Bench b(pages);
+  b.ups.silent = true;
+  b.ml.start(b.now);
+  b.run(10500);
+  CHECK(b.ml.state() == Microlink::State::BACKOFF, "not backing off");
+  b.ml.retry_now(b.now);
+  CHECK(b.ml.state() == Microlink::State::STARTING, "retry_now didn't start a session");
+  b.run(500);
+  CHECK(b.ups.inits == 11, "%u inits after retry_now", b.ups.inits);
+  b.ml.retry_now(b.now);  // already starting: nothing changes
+  CHECK(b.ml.state() == Microlink::State::STARTING, "retry_now disturbed a start");
+
+  Bench r(pages);
+  r.ups.refuse_logins = true;
+  r.ml.start(r.now);
+  r.run(60000);
+  CHECK(r.ml.state() == Microlink::State::BACKOFF, "not backing off after a refused login");
+  r.ml.retry_now(r.now);
+  CHECK(r.ml.state() == Microlink::State::BACKOFF, "retry_now cut short a refused login's wait");
+  r.check_read_only("retry_now");
+  b.check_read_only("retry_now");
+}
+
+static void test_turns(const std::vector<uint8_t> &pages) {
+  // The board lets the UPS answer before reading feature reports: awaiting_reply() says when.
+  Bench b(pages);
+  b.ml.set_request_gap(100);
+  b.ml.start(b.now);
+  b.run_until_live(30000);
+  unsigned waiting = 0, idle = 0;
+  const unsigned nexts = b.ups.nexts;
+  for (int i = 0; i < 10000; i++) {
+    b.run(1);
+    if (b.ml.awaiting_reply(b.now))
+      waiting++;
+    else
+      idle++;
+  }
+  // 25 ms for each answer, then a 100 ms gap: about a fifth of the time waiting.
+  CHECK(waiting > 1500 && waiting < 2500, "%u ms waiting, %u idle", waiting, idle);
+  const unsigned asked = b.ups.nexts - nexts;
+  CHECK(asked >= 70 && asked <= 90, "%u pages asked for in 10 s with a 100 ms gap", asked);
+  b.check_read_only("turns");
+}
+
+static void test_slow_values(const std::vector<uint8_t> &pages) {
+  // Measurements go stale after 30 s without their page; ratings after 10 minutes.
+  Bench b(pages);
+  b.ml.start(b.now);
+  b.run_until_live(30000);
+  b.run(3000);
+  float f;
+  CHECK(b.ml.get(MlValue::LOAD, b.now, &f) && b.ml.get(MlValue::REAL_POWER_NOMINAL, b.now, &f), "values missing");
+  b.ups.silent = true;
+  b.run(31000);
+  CHECK(!b.ml.get(MlValue::LOAD, b.now, &f), "load still reported after 31 s without its page");
+  CHECK(!b.ml.real_power(b.now, &f), "power still reported without the load");
+  CHECK(b.ml.get(MlValue::REAL_POWER_NOMINAL, b.now, &f) && near(f, 900, 0.5), "power rating lost after 31 s");
+  b.run(570000);
+  CHECK(!b.ml.get(MlValue::REAL_POWER_NOMINAL, b.now, &f), "power rating still reported after 10 minutes");
+  b.check_read_only("slow values");
+}
+
 int main(int argc, char **argv) {
   const char *path = argc > 1 ? argv[1] : "tests/fixtures/smc1500ic_microlink_pages.bin";
   const std::vector<uint8_t> pages = load(path);
@@ -670,6 +736,9 @@ int main(int argc, char **argv) {
   test_refused(pages);
   test_no_answer(pages);
   test_layout_change(pages);
+  test_retry_now(pages);
+  test_turns(pages);
+  test_slow_values(pages);
   printf("microlink: %s (%d failures)\n", failures ? "FAILED" : "OK", failures);
   return failures ? 1 : 0;
 }

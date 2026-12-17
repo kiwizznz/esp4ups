@@ -12,7 +12,7 @@ APC's SmartConnect models are a common case. Their green SmartConnect Ethernet p
 
 | UPS | USB ID | UPS firmware | Result |
 |---|---|---|---|
-| APC Smart-UPS C 1500 with SmartConnect (SMC1500IC) | `051D:0003` | 02.0 (ID 1061) and 06.0 (ID 1028) | Every value listed below reads correctly. Microlink works on both firmware versions, and its readings match NUT's on 02.0. |
+| APC Smart-UPS C 1500 with SmartConnect (SMC1500IC) | `051D:0003` | 02.0 (ID 1061) and 06.0 (ID 1028) | Every value listed below reads correctly. Microlink reads on both firmware versions, and its readings match NUT's on 02.0. Read flat out, both UPSs stopped taking Microlink messages after 10 to 13 minutes (see [When the UPS stops listening](#when-the-ups-stops-listening)). |
 
 Tested with ESPHome 2026.12.1. The config needs ESPHome 2026.11 or newer.
 
@@ -55,7 +55,7 @@ The board only reads from the UPS. It can't shut the UPS down, run a self-test o
 | **Battery date (UPS)** | The battery date the UPS stores (NUT calls it `battery.date`) |
 | **Battery replacement due**, **Battery life** | The UPS's estimate of when the battery needs replacing, and its verdict on it: `OK`, `Near end` or `Exceeded` |
 | **Power rating**, **Apparent power rating**, **High transfer voltage**, **Low transfer voltage** | Fixed values from the UPS |
-| **Microlink** | `Live`, `Starting`, `Logging in`, `Waiting to retry`, `Stopped`, `Not supported` or `Disconnected` |
+| **Microlink** | `Live`, `Starting`, `Logging in`, `Waiting to retry`, `Not responding`, `Stopped`, `Not supported` or `Disconnected` |
 
 **Energy.** To see kWh in Home Assistant's energy dashboard, add an *Integral* helper on *Power* (Settings → Devices & services → Helpers → Create helper → Integral sensor, with metric prefix k and time unit hours).
 
@@ -75,10 +75,21 @@ packages:
 
 **What changes when it's on.**
 
-- While Microlink runs, the SMC1500IC stops sending its status every 6 seconds, so the board asks for it every 6 seconds instead. The board also watches Microlink's own status word, which it reads several times a second, and reads the full status as soon as that changes.
-- The board reads about 37 Microlink pages a second, as PowerChute does, so the readings it sends to Home Assistant every `update_interval` are never more than a second old.
+- While Microlink runs, the SMC1500IC stops sending its status every 6 seconds, so the board asks for it every 6 seconds instead. The board also watches Microlink's own status word, which it reads every few seconds, and reads the full status as soon as that changes.
+- The board asks for a Microlink page 100 ms after the last one came (`microlink_request_gap`), about 7 pages a second. That reads every measurement several times between updates, so the readings it sends to Home Assistant every `update_interval` are a few seconds old at most. Ratings and settings come round less often, about every 45 seconds.
+- The UPS gets one request at a time. The board doesn't ask for its standard reports while a Microlink message is waiting for its answer, and Microlink waits while the board reads them. NUT's driver never mixes the two at all.
 - If the UPS stops answering, the board starts a new session after 10 seconds. If the UPS doesn't answer at all, the board waits 30 seconds, then longer each time, up to 5 minutes. If the UPS turns down the login three times, or describes its data in a way the board doesn't know, the board stops trying until the UPS is reconnected or the board restarts, and *Microlink* shows `Stopped`. The standard readings carry on in every case.
+- If the UPS stops taking Microlink messages altogether, *Microlink* shows `Not responding`. See [When the UPS stops listening](#when-the-ups-stops-listening).
 - A UPS without Microlink shows `Not supported` and works as before.
+
+### When the UPS stops listening
+
+In testing, both SMC1500ICs sometimes stopped taking Microlink messages. It happened 10 to 13 minutes into reading at full speed, with the board asking for its standard reports in between. The standard readings carried on as normal. The board now reads more gently (see above): that way the 06.0 unit read for 90 minutes without a stall or a single missed page. If a stall happens anyway, the board handles it like this:
+
+- It never cancels the message the UPS is holding up. The UPS takes it if it starts listening again, and the board then starts a new session at once.
+- Home Assistant keeps the last Microlink readings for 90 seconds, then shows them as unknown until the UPS answers again.
+- After 30 seconds, the board re-plugs the UPS in software: it switches its USB port off and on, as if the cable were pulled out and plugged back in. Home Assistant doesn't see the UPS disconnect unless it stays away for 30 seconds. The board tries this twice at most, 10 minutes apart.
+- On the UPS with firmware 02.0, nothing the board could do woke it once it stopped: the UPS took no message at all after a re-plug or a board restart. If *Microlink* stays `Not responding`, try unplugging the UPS's USB cable for a few seconds.
 
 ## Hardware, for each UPS
 
@@ -145,6 +156,7 @@ hid_ups:
 | `update_interval` | `30s` | How often to read battery charge, runtime and the other values. Status changes go out when the UPS reports them, whatever this is set to. |
 | `charging_off_delay` | `20s` | See [Reliability](#reliability). `0s` shows every change. |
 | `input_voltage`, `input_frequency`, `output_voltage`, `load` | off | Extra sensors, for UPSs that report them, or with Microlink on. Give each a `name`. |
+| `microlink_request_gap` | `100ms` | With Microlink on, how long to wait after each page before asking for the next. `0ms` asks at once, as PowerChute does. |
 | `microlink` | `false` | Also read APC Microlink (see [Microlink](#microlink-load-watts-and-mains-readings)). [`ups-microlink.yaml`](ups-microlink.yaml) sets it with all of Microlink's sensors, which need it: `real_power`, `apparent_power`, `output_current`, `output_frequency`, `temperature`, `efficiency`, `transfer_reason`, `battery_transfers`, `battery_date`, `battery_replace_date`, `battery_lifetime`, `real_power_nominal`, `apparent_power_nominal`, `input_transfer_high`, `input_transfer_low` and `microlink_status`. |
 
 For a board with different memory, override `esp32: flash_size:` (for example `8MB`) and `psram: mode:` (`quad` for boards with 2 MB of PSRAM). For a board with no PSRAM, add `psram: !remove`.
@@ -194,6 +206,7 @@ tests/run_tests.sh
 | *Status* says `No data` | The UPS stopped answering. The board restarts itself after 10 minutes. If that doesn't fix it, unplug the UPS's USB cable for a few seconds. |
 | A value looks wrong on another UPS model | Open an issue with the board's log from when the UPS connects (`esphome logs`), and the *Model* it shows. |
 | *Microlink* shows `Stopped` or `Waiting to retry` | The log (`hid_ups.microlink`) says why. The standard readings still work. Open an issue with the log from when the UPS connects. |
+| *Microlink* shows `Not responding` | The UPS has stopped taking Microlink messages (see [When the UPS stops listening](#when-the-ups-stops-listening)). The standard readings still work. Try unplugging the UPS's USB cable for a few seconds. The log shows the USB traffic just before it stopped, which helps if you open an issue. |
 | Can't find the board after flashing | If it can't join Wi-Fi it starts a hotspot named `<device_name> Hotspot`, using `fallback_ap_password`. Join it to enter your Wi-Fi details. |
 
 ## Alternatives and credits

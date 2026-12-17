@@ -120,7 +120,8 @@ class Microlink {
   static constexpr uint32_t REPLY_TIMEOUT_MS = 1000;    // ask again if no page comes
   static constexpr uint32_t SESSION_TIMEOUT_MS = 10000; // start a new session after this long without a page
   static constexpr uint32_t LOGIN_GRACE_MS = 15000;     // for the UPS to accept the login
-  static constexpr uint32_t FRESH_MS = 30000;           // values older than this are not reported
+  static constexpr uint32_t FRESH_MS = 30000;           // measurements older than this are not reported
+  static constexpr uint32_t SLOW_FRESH_MS = 600000;     // nor ratings and settings older than this
   static constexpr uint32_t BACKOFF_MIN_MS = 30000;
   static constexpr uint32_t BACKOFF_MAX_MS = 300000;
   static constexpr uint32_t REFUSED_BACKOFF_MS = 900000;
@@ -133,9 +134,10 @@ class Microlink {
   // Wait this long after a page before asking for the next. 0 asks at once, as PowerChute does.
   void set_request_gap(uint32_t ms) { this->gap_ms_ = ms; }
 
-  void start(uint32_t now);  // start talking, if idle and not given up
-  void stop();               // stop talking; keeps what was learned
-  void reset();              // forget the device too (unplugged); allows trying again
+  void start(uint32_t now);      // start talking, if idle and not given up
+  void stop();                   // stop talking; keeps what was learned
+  void reset();                  // forget the device too (unplugged); allows trying again
+  void retry_now(uint32_t now);  // if waiting to retry, start a session now
 
   // The payload of one tunnel Input report: the bytes after the report ID.
   void feed(const uint8_t *data, size_t len, uint32_t now);
@@ -143,8 +145,8 @@ class Microlink {
   // length, or returns 0. Send each message before asking for the next.
   size_t poll(uint32_t now, uint8_t *out, size_t out_size);
 
-  // A value from pages received in the last FRESH_MS. False if this UPS doesn't have it,
-  // or it hasn't been read recently.
+  // A value from pages received in the last FRESH_MS (SLOW_FRESH_MS for ratings and settings).
+  // False if this UPS doesn't have it, or it hasn't been read recently.
   bool get(MlValue v, uint32_t now, float *out) const;
   bool get_raw(MlValue v, uint32_t now, uint32_t *out) const;
   // Power drawn from the outputs: the load % of the UPS's real (W) and apparent (VA) ratings.
@@ -154,6 +156,8 @@ class Microlink {
   State state() const { return this->state_; }
   // In a session, logged in (or no login needed) and receiving pages.
   bool live() const { return this->state_ == State::RUNNING && this->login_ok_; }
+  // A message has gone out and the UPS's answer hasn't come, nor has the wait for it run out.
+  bool awaiting_reply(uint32_t now) const;
   // Stopped for good (until reset()): the UPS has nothing this can read, or refused the
   // login MAX_REFUSALS times.
   bool gave_up() const { return this->gave_up_; }
@@ -187,8 +191,8 @@ class Microlink {
   Built build_login_();
   void check_login_(uint32_t now);
   bool seen_in_session_(const Pos &p, uint32_t session) const;
-  bool fresh_(const Pos &p, uint32_t now) const;
-  bool read_(const Pos &p, uint32_t now, uint32_t *out) const;
+  bool fresh_(const Pos &p, uint32_t now, uint32_t max_age) const;
+  bool read_(const Pos &p, uint32_t now, uint32_t max_age, uint32_t *out) const;
   uint8_t random_byte_();
 
   LogFn log_fn_;

@@ -54,6 +54,7 @@ class HidUpsComponent : public usb_host::USBClient {
   void set_update_interval(uint32_t ms) { this->update_interval_ms_ = ms; }
   void set_charging_off_delay(uint32_t ms) { this->charging_hold_.set_delay(ms); }
   void set_microlink(bool on) { this->microlink_enabled_ = on; }
+  void set_microlink_request_gap(uint32_t ms) { this->ml_.set_request_gap(ms); }
 
 #ifdef USE_SENSOR
   void set_metric_sensor(Metric m, sensor::Sensor *s) { this->metric_sensors_[static_cast<size_t>(m)] = s; }
@@ -89,6 +90,8 @@ class HidUpsComponent : public usb_host::USBClient {
   void poll_next_feature_();
   // Read every polled report (status_only false) or just the status flags' reports.
   void start_poll_(bool status_only, uint32_t now);
+  // No Microlink message is waiting for its answer, so a feature report read may start.
+  bool tunnel_quiet_(uint32_t now) const;
   void drain_reports_();
   void publish_all_();
   void publish_flags_();
@@ -102,6 +105,35 @@ class HidUpsComponent : public usb_host::USBClient {
   void publish_microlink_(uint32_t now);
   void publish_microlink_status_();
   void log_microlink_summary_(uint32_t now);
+  // Whether Microlink was live recently enough to keep its last values rather than clear them.
+  bool ml_holding_(uint32_t now) const;
+
+  // The last USB exchanges, logged when the UPS stops taking Microlink messages, to show what
+  // came just before. Kinds: 'O' message out (its first byte), 'o' the UPS took it, 'P' Microlink
+  // page in (its first byte), 'F' feature report asked for, 'f' feature report in, 'H' other
+  // interrupt report in.
+  struct TraceEntry {
+    uint32_t ms;
+    char kind;
+    uint8_t value;
+  };
+  static constexpr size_t TRACE_LEN = 24;
+  TraceEntry trace_buf_[TRACE_LEN]{};
+  uint8_t trace_pos_{0};
+  bool out_open_{false};  // an 'O' has no 'o' yet
+  uint32_t ml_activity_ms_{0};  // the last Microlink message taken or page received
+  uint32_t poll_start_ms_{0};
+  uint32_t poll_end_ms_{0};
+  void trace_(char kind, uint8_t value) {
+    this->trace_buf_[this->trace_pos_] = TraceEntry{millis(), kind, value};
+    this->trace_pos_ = (this->trace_pos_ + 1) % TRACE_LEN;
+  }
+  void log_trace_(uint32_t now);
+
+  // Software re-plug: switch the USB port off and on, as if the UPS's cable were pulled out and
+  // plugged back in. Returns false if it can't start one now.
+  bool replug_(uint32_t now, const char *why);
+  void run_replug_(uint32_t now);
 
   // A report captured in the USB task, applied on the main loop.
   struct Report {
@@ -175,6 +207,24 @@ class HidUpsComponent : public usb_host::USBClient {
   uint8_t ml_shown_state_{0xFF};
   uint32_t ml_frames_at_summary_{0};
   uint32_t ml_summary_ms_{0};
+  // The UPS can stop taking OUT reports for minutes. The report waiting then stays queued:
+  // cancelling it means halting the endpoint, which can wait forever on the USB controller.
+  bool out_stuck_{false};
+  uint32_t ml_stalls_{0};
+  uint32_t ml_dropped_{0};  // messages not sent because the UPS still held the last one
+  bool ml_seen_live_{false};
+  uint32_t ml_live_ms_{0};        // when Microlink was last live
+  uint32_t ml_live_since_ms_{0};  // when the current live stretch began
+
+  // Software re-plug, and keeping Home Assistant's values steady while it runs.
+  bool replug_off_{false};  // the port is off, waiting to come back on
+  uint32_t replug_ms_{0};
+  bool replugged_{false};
+  uint32_t last_replug_ms_{0};
+  uint32_t replugs_{0};
+  uint8_t replug_tries_{0};  // re-plugs since the UPS last took a message
+  bool quiet_{false};  // don't publish "disconnected" for a re-plug unless the UPS stays away
+  uint32_t quiet_ms_{0};
 
 #ifdef USE_SENSOR
   sensor::Sensor *metric_sensors_[METRIC_COUNT]{};

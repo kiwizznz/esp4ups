@@ -330,7 +330,7 @@ ML_TEXT_SENSORS = {
         "set_battery_lifetime_sensor",
         text_sensor.text_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC, icon="mdi:battery-heart-variant"),
     ),
-    # Starting, Logging in, Live, Waiting to retry, Stopped, Not supported or Disconnected.
+    # Starting, Logging in, Live, Waiting to retry, Not responding, Stopped, Not supported or Disconnected.
     "microlink_status": (
         "set_microlink_status_sensor",
         text_sensor.text_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC, icon="mdi:lan-connect"),
@@ -359,6 +359,9 @@ CONFIG_SCHEMA = usb_device_schema(HidUpsComponent, vid=APC_VID, pid=APC_SMART_UP
         # APC models only give that way. Read only: the board sends the login answer APC's
         # PowerChute also sends, and requests for pages, nothing else.
         cv.Optional(CONF_MICROLINK, default=False): cv.boolean,
+        # Wait this long after each Microlink page before asking for the next. 100 ms still reads
+        # every measurement several times between updates; 0 asks at once, as PowerChute does.
+        cv.Optional("microlink_request_gap", default="100ms"): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_ONLINE): binary_sensor.binary_sensor_schema(
             device_class=DEVICE_CLASS_POWER
         ),
@@ -381,6 +384,7 @@ async def to_code(config):
     cg.add(var.set_update_interval(config[CONF_UPDATE_INTERVAL]))
     cg.add(var.set_charging_off_delay(config["charging_off_delay"]))
     cg.add(var.set_microlink(config[CONF_MICROLINK]))
+    cg.add(var.set_microlink_request_gap(config["microlink_request_gap"]))
 
     for key, (member, _) in SENSORS.items():
         if conf := config.get(key):
