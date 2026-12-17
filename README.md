@@ -89,7 +89,7 @@ In testing, both SMC1500ICs sometimes stopped taking Microlink messages. It happ
 - It never cancels the message the UPS is holding up. The UPS takes it if it starts listening again, and the board then starts a new session at once.
 - Home Assistant keeps the last Microlink readings for 90 seconds, then shows them as unknown until the UPS answers again.
 - After 30 seconds, the board re-plugs the UPS in software: it switches its USB port off and on, as if the cable were pulled out and plugged back in. Home Assistant doesn't see the UPS disconnect unless it stays away for 30 seconds. The board tries this twice at most, 10 minutes apart.
-- On the UPS with firmware 02.0, nothing the board could do woke it once it stopped: the UPS took no message at all after a re-plug, a board restart, or pulling its USB cable for a few seconds. Only the standard readings work on it until it's restarted. If *Microlink* stays `Not responding`, unplug the USB cable for a few seconds, and if that doesn't help, restart the UPS when it's safe to.
+- On the UPS with firmware 02.0, nothing the board could do woke it once it stopped: the UPS took no message at all after a re-plug, a board restart, or pulling its USB cable for a few seconds. Restarting the UPS brought it straight back. If *Microlink* stays `Not responding`, unplug the USB cable for a few seconds, and if that doesn't help, restart the UPS when it's safe to.
 
 ## Hardware, for each UPS
 
