@@ -56,6 +56,21 @@ class HidUpsComponent : public usb_host::USBClient {
   void set_microlink(bool on) { this->microlink_enabled_ = on; }
   void set_microlink_request_gap(uint32_t ms) { this->ml_.set_request_gap(ms); }
 
+  // How the board is doing, for a status light: 0 all good, 1 standard readings fine but
+  // Microlink isn't (stuck, stopped or waiting to retry), 2 the UPS stopped sending data,
+  // 3 no UPS connected.
+  enum class Health : uint8_t { OK = 0, MICROLINK = 1, NO_DATA = 2, DISCONNECTED = 3 };
+  Health health() const {
+    if (!this->ready_)
+      return Health::DISCONNECTED;
+    if (this->stale_)
+      return Health::NO_DATA;
+    if (this->microlink_enabled_ && this->ml_ready_ &&
+        (this->out_stuck_ || this->ml_.gave_up() || this->ml_.state() == Microlink::State::BACKOFF))
+      return Health::MICROLINK;
+    return Health::OK;
+  }
+
 #ifdef USE_SENSOR
   void set_metric_sensor(Metric m, sensor::Sensor *s) { this->metric_sensors_[static_cast<size_t>(m)] = s; }
   void set_ml_sensor(MlSensor m, sensor::Sensor *s) { this->ml_sensors_[static_cast<size_t>(m)] = s; }

@@ -91,6 +91,19 @@ In testing, both SMC1500ICs sometimes stopped taking Microlink messages. It happ
 - After 30 seconds, the board re-plugs the UPS in software: it switches its USB port off and on, as if the cable were pulled out and plugged back in. Home Assistant doesn't see the UPS disconnect unless it stays away for 30 seconds. The board tries this twice at most, 10 minutes apart.
 - On the UPS with firmware 02.0, nothing the board could do woke it once it stopped: the UPS took no message at all after a re-plug, a board restart, or pulling its USB cable for a few seconds. Restarting the UPS brought it straight back. If *Microlink* stays `Not responding`, unplug the USB cable for a few seconds, and if that doesn't help, restart the UPS when it's safe to.
 
+## Status light
+
+The board's RGB LED shows how things are, so you can tell at a glance behind the UPS:
+
+| Light | Meaning |
+|---|---|
+| Green blip every 5 s | All good. If it stops blinking, the board has frozen (it restarts itself if it hangs). |
+| Amber blink every 2 s | Microlink isn't answering. Charge, runtime and status still work. |
+| Red, flashing every second | The UPS has stopped sending data, or isn't connected. |
+| Blue blink every 2 s | No Wi-Fi, or Home Assistant isn't connected. |
+
+The *Status light* switch in Home Assistant turns it off. On many of these boards, the YN038-V1.1 included, the LED stays dark until you bridge the two pads marked `RGB` next to it with a blob of solder. The LED is on GPIO48. If yours is on another pin, set `status_led_pin` under `substitutions:` in the device file.
+
 ## Hardware, for each UPS
 
 - **An ESP32-S3 dev board with two USB-C ports**, such as the common "ESP32-S3-DevKitC-1 N16R8" boards (16 MB flash, 8 MB PSRAM), about US$10 to 15. The one tested is labelled **YN038-V1.1**.

@@ -11,6 +11,13 @@
 #
 # The hid_ups component isn't included here: each device file says where it comes from.
 
+substitutions:
+  # The board's RGB status LED (WS2812): GPIO48 on most ESP32-S3 DevKitC-1 copies,
+  # GPIO38 on some. Many copies, the YN038-V1.1 included, leave it unconnected until
+  # the two pads marked RGB next to the LED are bridged with solder.
+  # Override this in the device file if yours differs.
+  status_led_pin: GPIO48
+
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
@@ -32,6 +39,8 @@ psram:
 # The native USB port belongs to the UPS, so logs go to UART0 (the COM port).
 logger:
   hardware_uart: UART0
+  logs:
+    light: WARN   # the status light would log every blink
 
 api:
   encryption:
@@ -53,6 +62,7 @@ captive_portal:
 usb_host:
 
 hid_ups:
+  id: ups
   update_interval: 30s
   status:
     name: "Status"
@@ -165,3 +175,68 @@ text_sensor:
   - platform: wifi_info
     ip_address:
       name: "IP address"
+
+# Status light on the board's RGB LED, so you can see at a glance behind the UPS:
+#   green blip every 5 s     all good (if it stops blinking, the board has frozen)
+#   amber blink every 2 s    standard readings fine, but Microlink isn't answering
+#   red blink every second   the UPS stopped sending data, or isn't connected
+#   blue blink every 2 s     no Wi-Fi, or Home Assistant isn't connected
+# The "Status light" switch in Home Assistant turns it off.
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_rgb
+    internal: true
+    pin: ${status_led_pin}
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+
+switch:
+  - platform: template
+    id: status_light_on
+    name: "Status light"
+    icon: mdi:led-on
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          static uint32_t tick = 0;
+          static int last = -1;
+          tick++;
+          // r, g, b out of 255; how many 100 ms ticks per cycle; how many of them lit.
+          uint8_t r = 0, g = 0, b = 0;
+          uint32_t period = 50, lit = 1;
+          using H = esphome::hid_ups::HidUpsComponent::Health;
+          H h = id(ups).health();
+          bool net = wifi::global_wifi_component->is_connected() &&
+                     api::global_api_server->is_connected();
+          if (h == H::DISCONNECTED || h == H::NO_DATA) {
+            r = 255; period = 10; lit = 5;
+          } else if (!net) {
+            b = 255; period = 20; lit = 2;
+          } else if (h == H::MICROLINK) {
+            r = 255; g = 110; period = 20; lit = 2;
+          } else {
+            g = 255; period = 50; lit = 2;
+          }
+          bool on = id(status_light_on).state && (tick % period) < lit;
+          int key = on ? (r << 16 | g << 8 | b) : 0;
+          if (key == last)
+            return;
+          last = key;
+          auto call = id(status_rgb).make_call();
+          if (on) {
+            call.set_state(true);
+            call.set_rgb(r / 255.0f, g / 255.0f, b / 255.0f);
+            call.set_brightness(0.6f);
+          } else {
+            call.set_state(false);
+          }
+          call.set_transition_length(0);
+          call.perform();
