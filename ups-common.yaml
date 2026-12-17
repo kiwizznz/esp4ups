@@ -13,8 +13,8 @@
 
 substitutions:
   # The board's RGB status LED (WS2812): GPIO48 on most ESP32-S3 DevKitC-1 copies,
-  # GPIO38 on some. Many copies, the YN038-V1.1 included, leave it unconnected until
-  # the two pads marked RGB next to the LED are bridged with solder.
+  # GPIO38 on some. A few copies leave it unconnected until the two pads marked RGB
+  # next to the LED are bridged with solder; the YN038-V1.1 doesn't.
   # Override this in the device file if yours differs.
   status_led_pin: GPIO48
 
