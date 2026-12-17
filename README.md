@@ -89,7 +89,7 @@ In testing, both SMC1500ICs sometimes stopped taking Microlink messages. It happ
 - It never cancels the message the UPS is holding up. The UPS takes it if it starts listening again, and the board then starts a new session at once.
 - Home Assistant keeps the last Microlink readings for 90 seconds, then shows them as unknown until the UPS answers again.
 - After 30 seconds, the board re-plugs the UPS in software: it switches its USB port off and on, as if the cable were pulled out and plugged back in. Home Assistant doesn't see the UPS disconnect unless it stays away for 30 seconds. The board tries this twice at most, 10 minutes apart.
-- On the UPS with firmware 02.0, nothing the board could do woke it once it stopped: the UPS took no message at all after a re-plug or a board restart. If *Microlink* stays `Not responding`, try unplugging the UPS's USB cable for a few seconds.
+- On the UPS with firmware 02.0, nothing the board could do woke it once it stopped: the UPS took no message at all after a re-plug, a board restart, or pulling its USB cable for a few seconds. Only the standard readings work on it until it's restarted. If *Microlink* stays `Not responding`, unplug the USB cable for a few seconds, and if that doesn't help, restart the UPS when it's safe to.
 
 ## Hardware, for each UPS
 
@@ -206,7 +206,7 @@ tests/run_tests.sh
 | *Status* says `No data` | The UPS stopped answering. The board restarts itself after 10 minutes. If that doesn't fix it, unplug the UPS's USB cable for a few seconds. |
 | A value looks wrong on another UPS model | Open an issue with the board's log from when the UPS connects (`esphome logs`), and the *Model* it shows. |
 | *Microlink* shows `Stopped` or `Waiting to retry` | The log (`hid_ups.microlink`) says why. The standard readings still work. Open an issue with the log from when the UPS connects. |
-| *Microlink* shows `Not responding` | The UPS has stopped taking Microlink messages (see [When the UPS stops listening](#when-the-ups-stops-listening)). The standard readings still work. Try unplugging the UPS's USB cable for a few seconds. The log shows the USB traffic just before it stopped, which helps if you open an issue. |
+| *Microlink* shows `Not responding` | The UPS has stopped taking Microlink messages (see [When the UPS stops listening](#when-the-ups-stops-listening)). The standard readings still work. Unplug the UPS's USB cable for a few seconds, and if that doesn't help, restart the UPS when it's safe to. The log shows the USB traffic just before it stopped, which helps if you open an issue. |
 | Can't find the board after flashing | If it can't join Wi-Fi it starts a hotspot named `<device_name> Hotspot`, using `fallback_ap_password`. Join it to enter your Wi-Fi details. |
 
 ## Alternatives and credits
