@@ -19,6 +19,7 @@ hid_ups:
     name: "Load"
     accuracy_decimals: 1
   real_power:
+    id: ups_power
     name: "Power"
   apparent_power:
     name: "Apparent power"
@@ -54,3 +55,19 @@ hid_ups:
     name: "High transfer voltage"
   input_transfer_low:
     name: "Low transfer voltage"
+
+# Energy for Home Assistant's energy dashboard: the Power reading added up over time.
+# Kept across restarts; while Power is unknown nothing is added.
+sensor:
+  - platform: integration
+    name: "Energy"
+    sensor: ups_power
+    time_unit: h
+    integration_method: trapezoid
+    restore: true
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    filters:
+      - multiply: 0.001

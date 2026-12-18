@@ -57,7 +57,7 @@ The board only reads from the UPS. It can't shut the UPS down, run a self-test o
 | **Power rating**, **Apparent power rating**, **High transfer voltage**, **Low transfer voltage** | Fixed values from the UPS |
 | **Microlink** | `Live`, `Starting`, `Logging in`, `Waiting to retry`, `Not responding`, `Stopped`, `Not supported` or `Disconnected` |
 
-**Energy.** To see kWh in Home Assistant's energy dashboard, add an *Integral* helper on *Power* (Settings → Devices & services → Helpers → Create helper → Integral sensor, with metric prefix k and time unit hours).
+**Energy.** With Microlink on, *Energy* is the UPS's output in kWh, added up from *Power*, and kept across restarts. In Home Assistant's energy dashboard, add the UPS as a device: pick *Energy* under device energy consumption and *Power* under device power consumption.
 
 ## Microlink: load, watts and mains readings
 
